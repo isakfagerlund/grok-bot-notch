@@ -24,17 +24,21 @@ enum Haptics {
     private static let queue = DispatchQueue(label: "haptics")
 
     private static var lastStrongTap = Date.distantPast
+    private static var isBusy = false
 
     /// Fires the tap without blocking the caller. `soft` is the light tick used when the pointer
     /// moves onto a row; it is skipped right after a full tap so opening the panel onto a row
-    /// does not tap twice.
+    /// does not tap twice, and dropped while another tap is still going out so ticks never
+    /// queue up behind the pointer.
     static func tap(soft: Bool = false) {
         queue.async {
             if soft {
-                guard Date().timeIntervalSince(lastStrongTap) > 0.35 else { return }
+                guard !isBusy, Date().timeIntervalSince(lastStrongTap) > 0.35 else { return }
             } else {
                 lastStrongTap = Date()
             }
+            isBusy = true
+            defer { isBusy = false }
             if actuate(pattern: soft ? 1 : 6) == 0 {
                 DispatchQueue.main.async {
                     NSHapticFeedbackManager.defaultPerformer.perform(soft ? .alignment : .levelChange, performanceTime: .now)
@@ -43,25 +47,50 @@ enum Haptics {
         }
     }
 
-    /// Returns how many trackpads accepted the tap.
-    @discardableResult
-    static func actuate(pattern: Int32 = 6) -> Int {
+    // Opening an actuator takes about 150 ms per trackpad, so they stay open between taps and
+    // are looked up again only now and then (a Bluetooth trackpad may come and go) or when a
+    // tap fails.
+    private static var actuators: [AnyObject] = []
+    private static var actuatorsFoundAt = Date.distantPast
+
+    private static func openActuators() {
         guard let createList = symbol("MTDeviceCreateList", as: CreateList.self),
               let deviceID = symbol("MTDeviceGetDeviceID", as: GetDeviceID.self),
               let create = symbol("MTActuatorCreateFromDeviceID", as: CreateActuator.self),
               let open = symbol("MTActuatorOpen", as: OpenClose.self),
-              let actuate = symbol("MTActuatorActuate", as: Actuate.self),
-              let close = symbol("MTActuatorClose", as: OpenClose.self),
-              let devices = createList()?.takeRetainedValue() else { return 0 }
-
-        var fired = 0
+              let devices = createList()?.takeRetainedValue() else { return }
+        closeActuators()
         for index in 0..<CFArrayGetCount(devices) {
             guard let device = CFArrayGetValueAtIndex(devices, index) else { continue }
             var id: UInt64 = 0
-            guard deviceID(device, &id) == 0, let actuator = create(id)?.takeRetainedValue() else { continue }
-            guard open(actuator) == 0 else { continue }
-            if actuate(actuator, pattern, 0, 0, 0) == 0 { fired += 1 }
-            _ = close(actuator)
+            guard deviceID(device, &id) == 0, let actuator = create(id)?.takeRetainedValue(),
+                  open(actuator) == 0 else { continue }
+            actuators.append(actuator)
+        }
+        actuatorsFoundAt = Date()
+    }
+
+    private static func closeActuators() {
+        if let close = symbol("MTActuatorClose", as: OpenClose.self) { actuators.forEach { _ = close($0) } }
+        actuators = []
+    }
+
+    /// Opens the actuators ahead of the first tap.
+    static func warmUp() { queue.async { openActuators() } }
+
+    /// Returns how many trackpads accepted the tap. Call on one queue at a time.
+    @discardableResult
+    static func actuate(pattern: Int32 = 6) -> Int {
+        guard let actuate = symbol("MTActuatorActuate", as: Actuate.self) else { return 0 }
+        if actuators.isEmpty { openActuators() }
+        var fired = actuators.filter { actuate($0, pattern, 0, 0, 0) == 0 }.count
+        if fired < actuators.count || actuators.isEmpty {
+            // A trackpad went away or came back: look again and retry once.
+            openActuators()
+            fired = actuators.filter { actuate($0, pattern, 0, 0, 0) == 0 }.count
+        } else if Date().timeIntervalSince(actuatorsFoundAt) > 60 {
+            // Refresh after the tap, not before it, so the tap itself is never late.
+            openActuators()
         }
         return fired
     }

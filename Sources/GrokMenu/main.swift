@@ -23,6 +23,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         notch.model.quit = { NSApp.terminate(nil) }
         notch.pinExpanded = CommandLine.arguments.contains("--expanded")
         notch.start()
+        Haptics.warmUp()
 
         if Demo.isEnabled {
             roster.loadDemo()
