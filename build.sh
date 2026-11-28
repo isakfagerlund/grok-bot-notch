@@ -16,7 +16,7 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
 <dict>
     <key>CFBundleName</key><string>Grok Menu</string>
     <key>CFBundleDisplayName</key><string>Grok Menu</string>
-    <key>CFBundleIdentifier</key><string>dev.peer.grok-menu</string>
+    <key>CFBundleIdentifier</key><string>io.github.isakfagerlund.grok-bot-notch</string>
     <key>CFBundleExecutable</key><string>GrokMenu</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>0.1.0</string>

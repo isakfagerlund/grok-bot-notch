@@ -9,7 +9,8 @@ enum Demo {
         ("Sales", "star", "violet", "", LiveState(isRunning: true, activity: Activity(tool: "SetStatus", detail: "is running the full task"))),
         ("Research", "cloud", "blue", "", LiveState(isRunning: true, activity: Activity(tool: "WebSearch"))),
         ("Inbox", "tablet", "green", "", LiveState(isRunning: true, isComposing: true)),
-        ("Release Notes", "hex", "orange", "Draft for 4.2 is ready with three highlights.", nil),
+        ("Release Notes", "hex", "orange", "Draft for 4.2 is ready with three highlights.",
+         LiveState(settledAt: Date().timeIntervalSince1970 * 1000, outcome: "success")),
         ("Travel", "teardrop", "cyan", "Booked the 9:40 train to Hamburg.", nil),
         ("Support", "squircle", "magenta", "Answered 12 tickets overnight, flagged two.", nil),
         ("Finance", "pebble", "yellow", "October invoices are reconciled.", nil),
@@ -20,7 +21,7 @@ enum Demo {
     static var bots: [Bot] {
         rows.enumerated().map { index, row in
             Bot(id: "demo-\(index)", name: row.name, shape: row.shape, color: row.color, photoKey: nil,
-                lastActivityAt: Double(rows.count - index), preview: row.preview, isHidden: false, unreadCount: 0)
+                lastActivityAt: Double(rows.count - index), preview: row.preview, isHidden: false, unreadCount: row.name == "Travel" ? 2 : 0)
         }
     }
 

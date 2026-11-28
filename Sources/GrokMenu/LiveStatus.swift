@@ -21,6 +21,8 @@ final class LiveStatusClient {
     private var socket: URLSessionWebSocketTask?
     private var nextID = 1
     private var pollTask: Task<Void, Never>?
+    private var activePort: Int?
+    private var portAnswered = false
 
     func loadDemo() {
         connection = .connected
@@ -53,6 +55,58 @@ final class LiveStatusClient {
         Task { _ = try? await self.evaluate(script) }
     }
 
+    /// Opens the bot in Grok Bot's small pop-out chat window, centred under `anchor` (screen
+    /// points from the top left), and makes that window close itself once it loses focus.
+    func openPopout(botID: String, anchor: CGPoint) {
+        guard connection == .connected else { return }
+        let args = (try? JSONSerialization.data(withJSONObject: [botID])).flatMap { String(data: $0, encoding: .utf8) } ?? "[\"\"]"
+        let open = "window.desktop.main.openChatPopout({ agentId: \(args)[0], at: { x: \(Int(anchor.x)), y: \(Int(anchor.y)) } }); true"
+        Task {
+            _ = try? await self.evaluate(open)
+            // The pop-out is its own page; wait for it to appear, then arm it.
+            for _ in 0..<20 {
+                try? await Task.sleep(nanoseconds: 150_000_000)
+                if await self.armPopouts(botID: args) { return }
+            }
+        }
+    }
+
+    /// Runs in each pop-out page. Closes the window the first time it loses focus after
+    /// having had it, so clicking anywhere else dismisses the chat.
+    private static func armScript(botID: String) -> String {
+        """
+        (() => { if (!window.sandPopout || window.sandPopout.agentId !== \(botID)[0]) return false;
+          if (window.__notchArmed) return true;
+          window.__notchArmed = true;
+          let had = document.hasFocus();
+          window.addEventListener('focus', () => { had = true; });
+          window.addEventListener('blur', () => { if (!had) return;
+            setTimeout(() => { if (!document.hasFocus()) window.close(); }, 200); });
+          return true; })()
+        """
+    }
+
+    private func armPopouts(botID: String) async -> Bool {
+        guard let port = activePort, let listURL = URL(string: "http://127.0.0.1:\(port)/json/list"),
+              let (data, _) = try? await session.data(from: listURL),
+              let targets = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return false }
+        var armed = false
+        for target in targets where target["type"] as? String == "page" {
+            guard (target["title"] as? String ?? "").hasPrefix("Grok Bot ·"),
+                  let text = target["webSocketDebuggerUrl"] as? String, let url = URL(string: text) else { continue }
+            let socket = session.webSocketTask(with: url)
+            socket.resume()
+            defer { socket.cancel(with: .goingAway, reason: nil) }
+            let payload: [String: Any] = ["id": 1, "method": "Runtime.evaluate",
+                                          "params": ["expression": Self.armScript(botID: botID), "returnByValue": true]]
+            guard let body = try? JSONSerialization.data(withJSONObject: payload),
+                  (try? await socket.send(.string(String(data: body, encoding: .utf8)!))) != nil,
+                  case .string(let reply)? = try? await socket.receive() else { continue }
+            if reply.contains("\"value\":true") { armed = true }
+        }
+        return armed
+    }
+
     // MARK: - Polling
 
     private func tick() async {
@@ -68,7 +122,7 @@ final class LiveStatusClient {
         do {
             if socket == nil {
                 guard let url = await findPageSocketURL() else {
-                    newConnection = .noDebugPort
+                    newConnection = portAnswered ? .noWindow : .noDebugPort
                     return
                 }
                 let task = session.webSocketTask(with: url)
@@ -111,16 +165,21 @@ final class LiveStatusClient {
     }
 
     private func findPageSocketURL() async -> URL? {
+        portAnswered = false
         for port in candidatePorts() {
             guard let listURL = URL(string: "http://127.0.0.1:\(port)/json/list") else { continue }
             var request = URLRequest(url: listURL)
             request.timeoutInterval = 1
             guard let (data, _) = try? await session.data(for: request),
                   let targets = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { continue }
+            portAnswered = true
             let pages = targets.filter { $0["type"] as? String == "page" }
-            let match = pages.first { ($0["title"] as? String ?? "").contains("Grok Bot") }
+            // Pop-outs are titled "Grok Bot · <name>"; the main window is exactly "Grok Bot".
+            let match = pages.first { ($0["title"] as? String ?? "") == "Grok Bot" }
+                ?? pages.first { ($0["title"] as? String ?? "").contains("Grok Bot") }
                 ?? pages.first { ($0["url"] as? String ?? "").contains("app.asar") }
             if let text = match?["webSocketDebuggerUrl"] as? String, let url = URL(string: text) {
+                activePort = port
                 return url
             }
         }
@@ -165,6 +224,9 @@ final class LiveStatusClient {
             state.isComposing = value["isComposing"] as? Bool ?? false
             state.isAwaitingUser = value["isAwaiting"] as? Bool ?? false
             state.awaitingReason = value["awaitingReason"] as? String
+            state.settledAt = value["settledAt"] as? Double
+            state.outcome = value["outcome"] as? String
+            state.unread = value["unread"] as? Int
             if let activity = value["activity"] as? [String: Any] {
                 state.activity = Activity(
                     kind: activity["kind"] as? String, tool: activity["tool"] as? String,
@@ -190,11 +252,18 @@ final class LiveStatusClient {
       // The tree holds both the stored roster row (never running) and the row merged with live
       // state; the one showing activity is the live one.
       const take = o => {
-        const seen = agents[o.id];
+        const rec = agents[o.id] || (agents[o.id] = { rank: -1, keys: -1, settledAt: null, outcome: null, unread: null });
+        // Settlement and unread count can sit on either copy: keep the newest / most complete.
+        const s = o.lastTurnSettlement;
+        if (s && typeof s.settledAtMs === 'number' && (rec.settledAt == null || s.settledAtMs > rec.settledAt)) {
+          rec.settledAt = s.settledAtMs; rec.outcome = typeof s.outcome === 'string' ? s.outcome : null;
+        }
+        const keys = Object.keys(o).length;
+        if (keys > rec.keys && typeof o.unreadCount === 'number') { rec.keys = keys; rec.unread = o.unreadCount; }
         const score = rank(o);
-        if (seen && seen.rank >= score) return;
+        if (rec.rank >= score) return;
         const a = o.currentActivity, w = o.awaitingUserResponse;
-        agents[o.id] = {
+        Object.assign(rec, {
           rank: score,
           isRunning: !!(o.isRunning || o.isRunningTurn),
           isComposing: !!o.isComposingMessage,
@@ -202,7 +271,7 @@ final class LiveStatusClient {
           awaitingReason: w ? (w.reasonCopy || null) : null,
           activity: a ? { kind: a.kind ?? null, tool: a.tool ?? null, detail: a.detail ?? null,
                           target: typeof a.target === 'string' ? a.target : null } : null,
-        };
+        });
       };
       const scan = (v, depth) => {
         if (!v || typeof v !== 'object') return;

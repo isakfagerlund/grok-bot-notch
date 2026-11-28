@@ -25,6 +25,37 @@ enum Avatar {
         return image
     }
 
+    // MARK: - Parts for the animated character
+
+    enum Parts {
+        case photo(NSImage)
+        case mark(shape: String, from: NSColor, to: NSColor)
+    }
+
+    private static var partsCache: [String: Parts] = [:]
+
+    /// What the animated character is drawn from: the round photo, or shape and gradient.
+    static func parts(for bot: Bot, size: CGFloat) -> Parts {
+        let key = "\(bot.id)|\(bot.shape)|\(bot.color)|\(bot.photoKey ?? "")|\(size)"
+        if let cached = partsCache[key] { return cached }
+        let parts: Parts
+        if let photo = photo(for: bot, size: size) {
+            parts = .photo(photo)
+        } else {
+            let (from, to) = gradients[resolvedColor(bot)] ?? gradients["violet"]!
+            parts = .mark(shape: resolvedShape(bot), from: NSColor(hex: from), to: NSColor(hex: to))
+        }
+        partsCache[key] = parts
+        return parts
+    }
+
+    static func bodyCGPath(_ shape: String, in rect: CGRect) -> CGPath { bodyPath(shape, in: rect).cgPath }
+
+    /// Eyes turned by `gaze` degrees (right, down) from the rest pose; `openness` 0 is shut.
+    static func eyesCGPath(_ shape: String, in rect: CGRect, gaze: CGPoint, openness: CGFloat) -> CGPath {
+        eyes(shape, in: rect, gaze: gaze, openness: openness).cgPath
+    }
+
     // MARK: - Photo
 
     private static func photo(for bot: Bot, size: CGFloat) -> NSImage? {
@@ -238,15 +269,16 @@ enum Avatar {
     /// Narrow-topped silhouettes need the face lower down to keep both eyes on the body.
     private static let eyeDrop: [String: CGFloat] = ["teardrop": 0.34, "leaf": 0.34, "wedge": 0.2, "dome": 0.2, "arch": 0.2, "heart": 0.1]
 
-    private static func eyes(_ shape: String, in rect: NSRect) -> NSBezierPath {
+    private static func eyes(_ shape: String, in rect: NSRect, gaze: CGPoint = .zero, openness: CGFloat = 1) -> NSBezierPath {
         typealias Vec = (CGFloat, CGFloat, CGFloat)
         func spin(_ u: Vec, _ v: Vec, _ degrees: CGFloat) -> (Vec, Vec) {
             let c = cos(degrees * .pi / 180), s = sin(degrees * .pi / 180)
             return ((u.0 * c + v.0 * s, u.1 * c + v.1 * s, u.2 * c + v.2 * s),
                     (v.0 * c - u.0 * s, v.1 * c - u.1 * s, v.2 * c - u.2 * s))
         }
-        let yaw: CGFloat = 28.49 * 0.45, pitch: CGFloat = 28.62 * 0.45, roll: CGFloat = -13 * 0.6
-        let split: CGFloat = 15.46, eyeWidth: CGFloat = 0.186, eyeHeight: CGFloat = 0.412
+        let yaw: CGFloat = 28.49 * 0.45 + gaze.x, pitch: CGFloat = 28.62 * 0.45 - gaze.y, roll: CGFloat = -13 * 0.6
+        let split: CGFloat = 15.46, eyeWidth: CGFloat = 0.186
+        let eyeHeight: CGFloat = max(0.412 * openness, 0.035)
         var forward: Vec = (0, 0, 1), right: Vec = (1, 0, 0), down: Vec = (0, 1, 0)
         (forward, right) = spin(forward, right, yaw)
         (down, forward) = spin(down, forward, pitch)
@@ -258,7 +290,7 @@ enum Avatar {
             let (eyeForward, eyeRight) = spin(forward, right, split * side)
             let capsule = NSBezierPath(
                 roundedRect: NSRect(x: -eyeWidth / 2, y: -eyeHeight / 2, width: eyeWidth, height: eyeHeight),
-                xRadius: eyeWidth / 2, yRadius: eyeWidth / 2)
+                xRadius: min(eyeWidth, eyeHeight) / 2, yRadius: min(eyeWidth, eyeHeight) / 2)
             let transform = AffineTransform(
                 m11: eyeRight.0 * scale, m12: eyeRight.1 * scale, m21: down.0 * scale, m22: down.1 * scale,
                 tX: rect.midX + eyeForward.0 * scale, tY: rect.midY + (eyeForward.1 + (eyeDrop[shape] ?? 0)) * scale)

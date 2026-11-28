@@ -20,6 +20,23 @@ struct LiveState: Equatable {
     var isAwaitingUser = false
     var awaitingReason: String?
     var activity: Activity?
+    /// When the last turn ended (ms since 1970) and how: "success", "error" or "cancelled".
+    var settledAt: Double?
+    var outcome: String?
+    /// Unread count as the running app sees it; fresher than the roster file.
+    var unread: Int?
+
+    /// Grok Bot shows "finished" or "failed" for this long after a turn ends.
+    static let settledWindow: TimeInterval = 8
+
+    /// The end of the last turn, while it is still fresh enough to show.
+    func recentSettlement(now: Date = Date()) -> (date: Date, failed: Bool)? {
+        guard !isActive, let settledAt, outcome == "success" || outcome == "error" else { return nil }
+        let date = Date(timeIntervalSince1970: settledAt / 1000)
+        let age = now.timeIntervalSince(date)
+        guard age >= -2, age < Self.settledWindow else { return nil }
+        return (date, outcome == "error")
+    }
 
     var isActive: Bool { isAwaitingUser || isRunning || isComposing }
 }
@@ -34,6 +51,8 @@ struct Activity: Equatable {
 enum LiveConnection: Equatable {
     case appNotRunning
     case noDebugPort
+    /// The debug port answers but Grok Bot has no window open to read from.
+    case noWindow
     case connected
     case failed(String)
 }
